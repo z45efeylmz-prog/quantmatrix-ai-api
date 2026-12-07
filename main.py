@@ -7,8 +7,11 @@ Features sub-150ms in-memory cache pre-warming, 7/24 keep-alive, and zero-error 
 
 import os
 import sys
+import json
 import time
 import threading
+import urllib.request
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, List, Optional
 from fastapi import FastAPI, Query, Request
@@ -47,6 +50,97 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ─────────────────────────────────────────────────────────────
+# DUAL-GATE AUTH MIDDLEWARE (RapidAPI + Whop License Key)
+# ─────────────────────────────────────────────────────────────
+WHOP_KEY_CACHE: Dict[str, tuple] = {}
+WHOP_KEY_CACHE_TTL = 300  # 5 minutes
+
+def _verify_whop_key(user_key: str, whop_api_key: str) -> bool:
+    """Validate a Whop Membership ID or License Key via Whop v2 API (5-min cached)."""
+    now = time.time()
+    cached = WHOP_KEY_CACHE.get(user_key)
+    if cached and (now - cached[1]) < WHOP_KEY_CACHE_TTL:
+        return bool(cached[0])
+
+    valid = False
+    headers = {
+        "Authorization": f"Bearer {whop_api_key}",
+        "Accept": "application/json",
+        "User-Agent": "QuantMatrixAI/1.1",
+    }
+    # Support Whop v1 & v2 Membership IDs (mem_...) and License Keys
+    urls = [
+        ("GET",  f"https://api.whop.com/api/v1/memberships/{user_key}"),
+        ("GET",  f"https://api.whop.com/api/v2/memberships/{user_key}"),
+        ("POST", f"https://api.whop.com/api/v2/memberships/{user_key}/validate_license"),
+    ]
+    for method, url in urls:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=(b"{}" if method == "POST" else None),
+                headers={**headers, **({"Content-Type": "application/json"} if method == "POST" else {})},
+                method=method,
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    st = str(payload.get("status", "")).lower()
+                    if payload.get("valid") is True or st in ("active", "trialing", "completed"):
+                        valid = True
+                        break
+        except Exception:
+            continue
+
+    WHOP_KEY_CACHE[user_key] = (valid, now)
+    return valid
+
+
+@app.middleware("http")
+async def dual_gate_auth_middleware(request: Request, call_next):
+    """
+    Allows:
+      1. Public routes (/, /health, /docs, /redoc, /openapi.json)
+      2. RapidAPI proxy traffic (never breaks existing RapidAPI subscribers)
+      3. Whop subscribers passing X-API-Key header or ?api_key= query param
+    Active only when WHOP_AUTH_ENFORCE=true AND WHOP_API_KEY is configured in Vercel env.
+    """
+    path = request.url.path
+    if not path.startswith("/api/v1/"):
+        return await call_next(request)
+
+    enforce = os.getenv("WHOP_AUTH_ENFORCE", "false").lower() == "true"
+    whop_api_key = os.getenv("WHOP_API_KEY", "").strip()
+    if not enforce or not whop_api_key:
+        return await call_next(request)
+
+    # Gate 1: RapidAPI proxy traffic
+    rapid_secret = os.getenv("RAPIDAPI_PROXY_SECRET", "").strip()
+    req_rapid_secret = request.headers.get("x-rapidapi-proxy-secret", "")
+    if rapid_secret and req_rapid_secret == rapid_secret:
+        return await call_next(request)
+    if not rapid_secret and request.headers.get("x-rapidapi-user"):
+        return await call_next(request)
+
+    # Gate 2: Whop License Key / Membership ID
+    user_key = (
+        request.headers.get("x-api-key")
+        or request.query_params.get("api_key")
+        or ""
+    ).strip()
+    if user_key and _verify_whop_key(user_key, whop_api_key):
+        return await call_next(request)
+
+    return JSONResponse(
+        status_code=401,
+        content={
+            "success": False,
+            "error": "UNAUTHORIZED",
+            "message": "Valid Whop API Key required in 'X-API-Key' header (or ?api_key=). Subscribe at https://whop.com/aegis-quantitative-desk/quantmatrix-ai-crypto-signals-quant-api",
+        },
+    )
 
 # Initialize Core Mathematical Engines
 data_client = BinanceDataClient()
